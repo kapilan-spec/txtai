@@ -48,6 +48,7 @@ class TestOptional(unittest.TestCase):
             "milvus_lite",
             "model2vec",
             "msgpack",
+            "neo4j",
             "networkx",
             "nltk",
             "onnxmltools",
@@ -230,6 +231,9 @@ class TestOptional(unittest.TestCase):
 
         with self.assertRaises(ImportError):
             GraphFactory.create({"backend": "networkx"})
+
+        with self.assertRaises(ImportError):
+            GraphFactory.create({"backend": "hydradb"})
 
         with self.assertRaises(ImportError):
             GraphFactory.create({"backend": "rdbms"})

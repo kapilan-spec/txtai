@@ -4,6 +4,7 @@ Graph imports
 
 from .base import Graph
 from .factory import GraphFactory
+from .hydradb import HydraDB
 from .networkx import NetworkX
 from .query import Query
 from .rdbms import RDBMS
