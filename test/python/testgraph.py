@@ -4,6 +4,7 @@ Graph module tests
 
 import os
 import itertools
+import json
 import tempfile
 import unittest
 
@@ -12,6 +13,8 @@ from unittest.mock import patch
 from txtai.archive import ArchiveFactory
 from txtai.embeddings import Embeddings
 from txtai.graph import Graph, GraphFactory, Query
+from txtai.graph.hydradb import HydraDB
+from txtai.graph.networkx import NetworkX
 from txtai.graph.topics import Topics
 from txtai.serialize import SerializeFactory
 
@@ -378,6 +381,212 @@ class TestGraph(unittest.TestCase):
         self.assertIsNotNone(result["category"])
         self.assertIsNotNone(result["topic"])
         self.assertIsNotNone(result["topicrank"])
+
+    def testHydraDB(self):
+        """
+        Test creating a graph backed by HydraDB
+        """
+
+        store = _hydrastorage()
+        with patch("txtai.graph.hydradb.GraphDatabase", _HydraDatabase(store)):
+            graph = GraphFactory.create({"backend": "hydradb", "url": "bolt://hydra:7687", "token": "tok", "batch": 2})
+            self.assertIsInstance(graph, HydraDB)
+            self.assertEqual(graph.config["backend"], "hydradb")
+
+            graph.initialize()
+            graph.load(None)
+            self.assertIsNone(graph.topics)
+            self.assertIsNone(graph.categories)
+
+            graph.addnode(0, field={"nested": [1, True]}, label="x")
+            graph.addnode(1, name="y")
+            graph.addnode(2)
+            graph.addedge(1, 0, weight=0.25, kind="rel")
+            graph.addedge(0, 2, weight=0.5)
+            graph.topics = {"news": [0, 1]}
+            graph.categories = ["News", "Other"]
+            graph.save(None)
+            graph.save(None)
+
+            graph.load(None)
+            self.assertEqual(list(graph.scan()), [0, 1, 2])
+            self.assertEqual(graph.node(0)["field"], {"nested": [1, True]})
+            self.assertEqual(graph.node(0)["label"], "x")
+            self.assertEqual(graph.edgecount(), 2)
+            self.assertEqual(graph.edges(0)[1]["weight"], 0.25)
+            self.assertEqual(graph.edges(0)[1]["kind"], "rel")
+            self.assertEqual(graph.topics, {"news": [0, 1]})
+            self.assertEqual(graph.categories, ["News", "Other"])
+            self.assertNotIn("node", store["meta"])
+            self.assertTrue(any("SET n:TxtaiNode" in query for query, _ in store["calls"]))
+
+            subgraph = graph.filter([0, 2])
+            self.assertIsInstance(subgraph, NetworkX)
+            self.assertNotIsInstance(subgraph, HydraDB)
+            self.assertEqual(sorted(subgraph.scan()), [0, 2])
+
+            graph.backend.remove_edge(0, 1)
+            graph.save(None)
+            graph.load(None)
+            self.assertFalse(graph.hasedge(0, 1))
+            self.assertTrue(graph.hasedge(0, 2))
+
+            graph.removenode(2)
+            graph.save(None)
+            graph.load(None)
+            self.assertFalse(graph.hasnode(2))
+            self.assertEqual(graph.edgecount(), 0)
+            self.assertEqual(store["drivers"], 1)
+
+            graph.close()
+            self.assertTrue(store["closed"])
+            self.assertIsNone(graph.backend)
+
+    def testHydraDBBatch(self):
+        """
+        Test HydraDB writes are chunked at 1024 rows
+        """
+
+        store = _hydrastorage()
+        with patch("txtai.graph.hydradb.GraphDatabase", _HydraDatabase(store)):
+            graph = GraphFactory.create({"backend": "hydradb", "url": "bolt://hydra:7687", "token": "tok", "batch": 5000})
+            graph.initialize()
+            for node in range(1025):
+                graph.addnode(node)
+
+            graph.save(None)
+            sizes = [len(params["rows"]) for query, params in store["calls"] if "SET n:TxtaiNode" in query]
+            self.assertEqual(sizes, [1024, 1])
+
+            graph.load(None)
+            self.assertEqual(graph.count(), 1025)
+            graph.close()
+
+    def testHydraDBCollision(self):
+        """
+        Test HydraDB refuses a vertex id that already belongs to another node
+        """
+
+        store = _hydrastorage()
+        store["collision"] = True
+        with patch("txtai.graph.hydradb.GraphDatabase", _HydraDatabase(store)):
+            graph = GraphFactory.create({"backend": "hydradb", "url": "bolt://hydra:7687", "token": "tok"})
+            graph.initialize()
+            graph.addnode(1, label="a")
+
+            with self.assertRaises(ValueError):
+                graph.save(None)
+
+            self.assertFalse(store["nodes"])
+            graph.close()
+
+    def testHydraDBDefaults(self):
+        """
+        Test HydraDB connection defaults and environment overrides
+        """
+
+        previous = os.environ.pop("GRAPH_URL", None), os.environ.pop("GRAPH_TOKEN", None)
+        try:
+            store = _hydrastorage()
+            with patch("txtai.graph.hydradb.GraphDatabase", _HydraDatabase(store)):
+                graph = GraphFactory.create({"backend": "hydradb"})
+                graph.initialize()
+                graph.addnode(1, label="a")
+                graph.save(None)
+                self.assertEqual(store["url"], "bolt://localhost:7687")
+                self.assertEqual(store["database"], "default")
+                self.assertEqual(store["auth"], ("neo4j", None))
+                self.assertEqual(next(iter(store["nodes"].values()))["namespace"], "txtai")
+                graph.save(None)
+                self.assertEqual(store["drivers"], 1)
+                graph.close()
+
+            os.environ["GRAPH_URL"] = "bolt://example:7687"
+            os.environ["GRAPH_TOKEN"] = "env-token"
+            store = _hydrastorage()
+            with patch("txtai.graph.hydradb.GraphDatabase", _HydraDatabase(store)):
+                graph = GraphFactory.create({"backend": "hydradb", "graph": "graphs", "namespace": "ns"})
+                graph.initialize()
+                graph.addnode(1)
+                graph.save(None)
+                self.assertEqual(store["url"], "bolt://example:7687")
+                self.assertEqual(store["auth"], ("neo4j", "env-token"))
+                self.assertEqual(store["database"], "graphs")
+                self.assertEqual(next(iter(store["nodes"].values()))["namespace"], "ns")
+                graph.close()
+        finally:
+            os.environ.pop("GRAPH_URL", None)
+            os.environ.pop("GRAPH_TOKEN", None)
+            if previous[0] is not None:
+                os.environ["GRAPH_URL"] = previous[0]
+            if previous[1] is not None:
+                os.environ["GRAPH_TOKEN"] = previous[1]
+
+    @unittest.skipUnless(os.environ.get("HYDRADB_URL"), "HYDRADB_URL not set")
+    def testHydraDBLive(self):
+        """
+        Test a HydraDB graph against a running server
+        """
+
+        documents = [(uid, text, None) for uid, text in enumerate(self.data)]
+        settings = {"limit": 5, "minscore": 0.2, "approximate": False}
+        network = Embeddings({"path": "sentence-transformers/nli-mpnet-base-v2", "content": True, "graph": {**settings, "backend": "networkx"}})
+        network.index(documents)
+
+        hydra = Embeddings(
+            {
+                "path": "sentence-transformers/nli-mpnet-base-v2",
+                "content": True,
+                "graph": {
+                    **settings,
+                    "backend": "hydradb",
+                    "url": os.environ["HYDRADB_URL"],
+                    "token": os.environ.get("GRAPH_TOKEN"),
+                    "namespace": "txtai-live",
+                },
+            }
+        )
+        hydra.index(documents)
+
+        with tempfile.TemporaryDirectory() as path:
+            hydra.save(path)
+            hydra.close()
+            restored = Embeddings()
+            restored.load(path)
+
+        query = "MATCH (A)-[]->(B) RETURN A, B"
+        self.assertCountEqual(list(restored.graph.scan()), list(network.graph.scan()))
+        self.assertEqual(restored.graph.edgecount(), network.graph.edgecount())
+        self.assertEqual(_hydrakey(restored.search(query)), _hydrakey(network.search(query)))
+        restored.close()
+        network.close()
+
+    def testHydraDBReplace(self):
+        """
+        Test a new HydraDB index replaces the previous namespace on save
+        """
+
+        store = _hydrastorage()
+        config = {"backend": "hydradb", "url": "bolt://hydra:7687", "token": "tok", "namespace": "replace"}
+        with patch("txtai.graph.hydradb.GraphDatabase", _HydraDatabase(store)):
+            graph = GraphFactory.create(config)
+            graph.initialize()
+            graph.addnode(0)
+            graph.addnode(1)
+            graph.addedge(0, 1, weight=1.0)
+            graph.save(None)
+
+            graph = GraphFactory.create({"backend": "hydradb", "url": "bolt://hydra:7687", "token": "tok", "namespace": "replace"})
+            graph.initialize()
+            graph.addnode(5, label="new")
+            graph.save(None)
+            graph.load(None)
+
+            self.assertEqual(list(graph.scan()), [5])
+            self.assertEqual(graph.edgecount(), 0)
+            self.assertEqual(graph.node(5)["label"], "new")
+            self.assertTrue(any("DETACH DELETE" in query for query, _ in store["calls"]))
+            graph.close()
 
     def testIndex(self):
         """
@@ -941,3 +1150,284 @@ class TestGraph(unittest.TestCase):
         self.assertEqual(graph.edgecount(), 2)
         self.assertEqual(sum((len(graph.topics[x]) for x in graph.topics)), 6)
         self.assertEqual(len(graph.categories), 5)
+
+
+def _hydrastorage():
+    """
+    Empty fake HydraDB store.
+    """
+
+    return {
+        "nodes": {},
+        "edges": {},
+        "meta": None,
+        "calls": [],
+        "closed": False,
+        "drivers": 0,
+        "url": None,
+        "auth": None,
+        "database": None,
+        "collision": False,
+    }
+
+
+def _hydrakey(rows):
+    """
+    Stable comparison key for graph search rows.
+    """
+
+    return sorted(json.dumps(row, sort_keys=True, default=str) for row in rows)
+
+
+def _hydradeletenodes(store, parameters):
+    """
+    Deletes vertices and their edges from the fake store.
+    """
+
+    for row in parameters["rows"]:
+        vertex = row["vertex"]
+        store["nodes"].pop(vertex, None)
+        if store["meta"] and store["meta"]["vertex"] == vertex:
+            store["meta"] = None
+
+        store["edges"] = {key: edge for key, edge in store["edges"].items() if vertex not in (edge["source"], edge["target"])}
+
+    return []
+
+
+def _hydradeleteedges(store, parameters):
+    """
+    Deletes edges from the fake store.
+    """
+
+    for row in parameters["rows"]:
+        store["edges"].pop(row["edge"], None)
+
+    return []
+
+
+def _hydranodes(store, parameters):
+    """
+    Upserts node vertices in the fake store.
+    """
+
+    for row in parameters["rows"]:
+        store["nodes"][row["vertex"]] = row
+
+    return []
+
+
+def _hydrameta(store, parameters):
+    """
+    Upserts the metadata vertex in the fake store.
+    """
+
+    store["meta"] = parameters["rows"][0]
+    return []
+
+
+def _hydraedges(store, parameters):
+    """
+    Upserts edges in the fake store.
+    """
+
+    for row in parameters["rows"]:
+        store["edges"][row["edge"]] = row
+
+    return []
+
+
+def _hydracollision(store, parameters):
+    """
+    Looks up one vertex id in the fake store.
+    """
+
+    if store["collision"]:
+        return [{"vertex": parameters["vertex"], "namespace": "other", "node": -1}]
+
+    vertex = parameters["vertex"]
+    row = store["nodes"].get(vertex)
+    if row:
+        return [{"vertex": vertex, "namespace": row["namespace"], "node": row["node"]}]
+
+    if store["meta"] and store["meta"]["vertex"] == vertex:
+        return [{"vertex": vertex, "namespace": store["meta"]["namespace"], "node": None}]
+
+    return []
+
+
+def _hydra_page(rows, parameters, project):
+    """
+    Slices a sorted page of rows.
+    """
+
+    skip, limit = parameters["skip"], parameters["limit"]
+    return [project(row) for row in rows[skip : skip + limit]]
+
+
+def _hydrareadnodes(store, parameters):
+    """
+    Reads a page of nodes from the fake store.
+    """
+
+    rows = [row for row in store["nodes"].values() if row["namespace"] == parameters["namespace"]]
+    rows.sort(key=lambda item: item["node"])
+    return _hydra_page(rows, parameters, lambda row: {"node": row["node"], "attrs": row["attrs"]})
+
+
+def _hydrareadedges(store, parameters):
+    """
+    Reads a page of edges from the fake store.
+    """
+
+    rows = []
+    for edge in store["edges"].values():
+        source, target = store["nodes"].get(edge["source"]), store["nodes"].get(edge["target"])
+        if source and target and source["namespace"] == parameters["namespace"]:
+            rows.append({"source": source["node"], "target": target["node"], "weight": edge["weight"], "attrs": edge["attrs"]})
+
+    rows.sort(key=lambda item: (item["source"], item["target"]))
+    return _hydra_page(rows, parameters, lambda row: row)
+
+
+def _hydrareadmeta(store, parameters):
+    """
+    Reads metadata from the fake store.
+    """
+
+    meta = store["meta"]
+    if meta and meta["namespace"] == parameters["namespace"]:
+        return [{"topics": meta["topics"], "categories": meta["categories"]}]
+
+    return []
+
+
+def _hydraapply(store, query, parameters):
+    """
+    Applies one statement to the fake store and returns rows.
+    """
+
+    handlers = [
+        ("DETACH DELETE", _hydradeletenodes),
+        ("DELETE r", _hydradeleteedges),
+        ("SET n:TxtaiNode", _hydranodes),
+        ("SET n:TxtaiGraph", _hydrameta),
+        ("RETURN n.id AS vertex", _hydracollision),
+        ("RETURN n.node AS node", _hydrareadnodes),
+        ("RETURN s.node AS source", _hydrareadedges),
+        ("RETURN n.topics AS topics", _hydrareadmeta),
+        ("MERGE (s)-[r:TXTAI_EDGE", _hydraedges),
+    ]
+
+    for marker, method in handlers:
+        if marker in query:
+            return method(store, parameters)
+
+    raise AssertionError(f"unexpected query: {query}")
+
+
+class _HydraResult:
+    """
+    Fake Bolt result.
+    """
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def consume(self):
+        """
+        Finishes the statement.
+        """
+
+        return None
+
+
+class _HydraRecord(dict):
+    """
+    Fake Bolt record.
+    """
+
+    def data(self):
+        """
+        Returns this row as a dict.
+        """
+
+        return dict(self)
+
+
+class _HydraSession:
+    """
+    Fake Bolt session.
+    """
+
+    def __init__(self, store):
+        self.store = store
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def run(self, query, parameters=None):
+        """
+        Runs one statement against the fake store.
+        """
+
+        parameters = parameters or {}
+        self.store["calls"].append((query, parameters))
+        rows = _hydraapply(self.store, query, parameters)
+        return _HydraResult([_HydraRecord(row) for row in rows])
+
+
+class _HydraDriver:
+    """
+    Fake Bolt driver.
+    """
+
+    def __init__(self, store, url, auth=None):
+        store["drivers"] += 1
+        store["url"] = url
+        store["auth"] = auth
+        self.store = store
+
+    def verify_connectivity(self):
+        """
+        Marks the driver as connected.
+        """
+
+        self.store["verified"] = True
+
+    def session(self, database=None):
+        """
+        Opens a session for database.
+        """
+
+        self.store["database"] = database
+        return _HydraSession(self.store)
+
+    def close(self):
+        """
+        Closes the driver.
+        """
+
+        self.store["closed"] = True
+
+
+class _HydraDatabase:
+    """
+    Stand-in for neo4j.GraphDatabase.
+    """
+
+    def __init__(self, store):
+        self.store = store
+
+    def driver(self, url, auth=None):
+        """
+        Opens a fake driver.
+        """
+
+        return _HydraDriver(self.store, url, auth)

@@ -5,6 +5,7 @@ Factory module
 from ..util import Resolver
 
 from .base import Graph
+from .hydradb import HydraDB
 from .networkx import NetworkX
 from .rdbms import RDBMS
 
@@ -35,6 +36,8 @@ class GraphFactory:
             graph = NetworkX(config)
         elif backend == "rdbms":
             graph = RDBMS(config)
+        elif backend == "hydradb":
+            graph = HydraDB(config)
         else:
             graph = GraphFactory.resolve(backend, config)
 

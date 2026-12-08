@@ -6,7 +6,7 @@ When enabled, a graph network is built using the embeddings index. Graph nodes a
 
 ## backend
 ```yaml
-backend: networkx|rdbms|custom
+backend: networkx|rdbms|hydradb|custom
 ```
 
 Sets the graph backend. Defaults to `networkx`.
@@ -23,6 +23,40 @@ schema: database schema to store graph - defaults to being
         determined by the database
 nodes: table to store node data, defaults to `nodes`
 edges: table to store edge data, defaults to `edges`
+```
+
+The `hydradb` backend stores the same graph in [HydraDB](https://github.com/hydra-db/hydradb) over Bolt. Algorithms still run on the in-memory NetworkX copy. Node and edge attributes other than the edge weight are JSON-encoded. A local instance:
+
+```bash
+mkdir -p .hydradb/store
+printf '%s\n' 'local-development-token-32-bytes' > .hydradb/auth-token
+chmod 600 .hydradb/auth-token
+
+docker run -d --name hydradb \
+  -p 127.0.0.1:7687:7687 -p 127.0.0.1:8443:8443 -p 127.0.0.1:9090:9090 \
+  -v "$PWD/.hydradb/store:/data" \
+  -v "$PWD/.hydradb/auth-token:/run/secrets/auth-token:ro" \
+  -e CLOUD_PROVIDER=local -e LOCAL_PATH=/data \
+  -e GRAPH_NAMESPACE=default -e GRAPH_ID=default \
+  -e GRAPH_CELL_ID=cell-0 -e GRAPH_CELLS=cell-0 -e GRAPH_NODE_ID=node-0 \
+  -e GRAPH_ADVERTISED_BOLT_ADDR=127.0.0.1:7687 \
+  -e GRAPH_BOLT_NODE_ADDRESSES=node-0=127.0.0.1:7687 \
+  -e GRAPH_AUTH_TOKEN_FILE=/run/secrets/auth-token -e GRAPH_ALLOW_PLAINTEXT=true \
+  ghcr.io/hydra-db/hydradb:latest
+
+curl -fsS http://127.0.0.1:9090/readyz && echo READY
+```
+
+On Linux, `chown` the store and token to uid `10001` before starting the container. Bolt uses any username and the token as the password.
+
+### hydradb
+```yaml
+url: Bolt URL, defaults to bolt://localhost:7687, alternatively can be set via
+     the GRAPH_URL environment variable
+token: Bolt password, alternatively can be set via the GRAPH_TOKEN environment variable
+graph: HydraDB graph id, which is the Bolt database name, defaults to `default`
+namespace: namespace for this graph inside the HydraDB graph, defaults to `txtai`
+batch: rows per write, defaults to 1024 and cannot exceed 1024
 ```
 
 ## batchsize
